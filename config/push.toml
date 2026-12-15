@@ -17,7 +17,7 @@ push_weekday = 2
 push_time = "09:00"
 
 # 5. 双周起算基准日（格式 "YYYY-MM-DD"）
-anchor_date = "2026-11-24"
+anchor_date = "2026-12-15"
 
 # 6. 活动统计范围：start_weekday=5 表示从本周五起，连续统计 span_days 天（15=至下下个周五）
 start_weekday = 5
