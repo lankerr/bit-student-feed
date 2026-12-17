@@ -10,6 +10,10 @@ from .push_config import DEFAULTS, load_config, validate_config, window_dates
 CAREER = "北理就业官网·"
 EVENT_SOURCES = {"宣讲会", "双选会", "指导活动"}
 JOB_SOURCES = {"招聘职位", "实习信息"}
+JOB_LOOKBACK_DAYS = 14
+JOB_TITLE = re.compile(r"招聘|实习|校招|春招|秋招|补录|选调|招录|人才引进|招贤")
+NON_JOB = re.compile(r"^(新闻|双选|宣讲|活动|指导|政策|回顾)\s*[丨|｜]|招聘会|宣讲会|双选会|求职技巧|经验分享|"
+                     r"拟录用|录用名单|已截止|已结束|已招满|停止招聘|取消招聘|暂停招聘|报名结束|就业手续")
 SKIP = re.compile(r"圆满|落幕|收官|回顾|喜报|荣获|祝贺|采购|招标|中标|成交|比选|询价|磋商|更正公告|结果公告|暂缓举办|延期举办|取消举办")
 START = re.compile(r"活动开始（官网字段）：(\d{4}-\d{2}-\d{2})")
 END = re.compile(r"(?:招聘有效截止|活动结束)（官网字段）：(\d{4}-\d{2}-\d{2})")
@@ -121,6 +125,15 @@ def _field(body, *labels):
     return ""
 
 
+def job_notice(source, title):
+    """Job listings are typed by the careers site. Other channels need a clear hiring title."""
+    if NON_JOB.search(title):
+        return False
+    if source.startswith(CAREER) and source.removeprefix(CAREER) in JOB_SOURCES:
+        return True
+    return source in ("北理就业", CAREER + "通知公告") and bool(JOB_TITLE.search(title))
+
+
 def collect_pool(items, now):
     """Extract body-free verified activity entries and candidate leads."""
     local = datetime.fromtimestamp(now, TZ)
@@ -128,7 +141,8 @@ def collect_pool(items, now):
     for item in items:
         title, source = item.get("title", ""), item.get("source", "")
         c = item.get("classification") or {}
-        if SKIP.search(title) or c.get("event_status") in ("expired", "recap") or activity_expired(item, local):
+        if (SKIP.search(title) or item.get("body_status") == "deleted"
+                or c.get("event_status") in ("expired", "recap") or activity_expired(item, local)):
             continue
         body = item.get("body") or ""
         if (
@@ -170,16 +184,22 @@ def collect_pool(items, now):
         if not verified or not dates:
             end_match = END.search(body)
             official_end = end_match.group(1) if end_match else ""
-            useful_title = is_job or kind in EVENT_SOURCES or bool(
+            hiring = job_notice(source, title)
+            useful_title = hiring or kind in EVENT_SOURCES or bool(
                 re.search(r"讲座|报名|征稿|论坛|竞赛|大赛|招募|申请|奖学金|宣讲|双选", title)
             )
             years = [int(y) for y in re.findall(r"(?<!\d)20\d{2}(?!\d)", title)]
-            if re.search(r"公示|通过名单|评选结果|档案", title) or years and max(years) < local.year:
+            # A December opening can still be recent in early January.
+            year_floor = (local - timedelta(days=JOB_LOOKBACK_DAYS)).year if hiring else local.year
+            if re.search(r"公示|通过名单|评选结果|档案", title) or years and max(years) < year_floor:
                 useful_title = False
             if useful_title:
                 entry = _entry(item, c, "", event, deadline, False)
                 entry["_published_at"] = int(item.get("published_at") or 0)
                 entry["_official_end"] = official_end
+                if hiring:
+                    entry["_publication_status"] = item.get("publication_status", "known")
+                    entry["_source_expiry"] = int(item.get("source_expiry") or 0)
                 pool.append(entry)
             continue
         due = min(dates)
@@ -197,6 +217,20 @@ def select_from_pool(pool, now, cfg=None, start_date=None, end_date=None):
         if not entry.get("date_verified"):
             published_at = int(raw.get("_published_at") or 0)
             official_end = raw.get("_official_end") or ""
+            if job_notice(entry.get("source", ""), entry["title"]):
+                # Check old cached pools too. Never display a listing expiry as a submission cutoff.
+                expiry = int(raw.get("_source_expiry") or 0)
+                dates = (official_end, entry.get("deadline"), entry.get("event_date"))
+                if (expiry and expiry < now) or any(day and day < today for day in dates):
+                    continue
+                if now - JOB_LOOKBACK_DAYS * 86400 <= published_at <= now:
+                    posted = datetime.fromtimestamp(published_at, TZ).date().isoformat()
+                    label = "首次收录" if raw.get("_publication_status") == "unknown" else "发布"
+                    entry.update(job_posted_at=published_at, category="career", fact="",
+                                 when=f"{posted} {label}，投递截止待核实",
+                                 deadline=None, deadline_evidence="", event_date=None, event_evidence="",
+                                 deadline_year_inferred=False, summary="", next_step="请打开原文确认投递条件。",
+                                 scope_note="岗位刊登有效期与实际投递截止可能不同。")
             recent = published_at >= now - 21 * 86400
             closing_soon = bool(official_end and today <= official_end <= span["end"])
             if recent or closing_soon:
@@ -226,6 +260,12 @@ def select_from_pool(pool, now, cfg=None, start_date=None, end_date=None):
                 seen.add(item["id"])
         groups[key] = unique
     return span, groups
+
+
+def recent_jobs(groups):
+    """Show recent openings from the unverified ledger without counting them as dated activities."""
+    return sorted((item for item in groups.get("leads", []) if item.get("job_posted_at")),
+                  key=lambda item: (-item["job_posted_at"], item["title"]))
 
 
 def select(items, now, cfg=None, start_date=None, end_date=None):

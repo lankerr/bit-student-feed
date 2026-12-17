@@ -16,6 +16,7 @@ const state = {
 };
 
 let allArticles = [];
+let recentJobs = [];
 const TOKEN_KEY = 'bitfeed_gh_pat';
 
 function shanghaiToday() {
@@ -226,6 +227,33 @@ function getFilteredArticles() {
     .sort((x, y) => x.due.localeCompare(y.due) || (x.a.title || '').localeCompare(y.a.title || '', 'zh'));
 }
 
+function postedLabel(a) {
+  const label = a.publication_status === 'unknown' ? '首次收录' : '发布';
+  return shanghaiDayFromTs(a.published_at) + ' ' + label;
+}
+
+function renderJobs(ids) {
+  const byId = new Map(allArticles.map(a => [a.id, a]));
+  recentJobs = ids.map(id => byId.get(id)).filter(Boolean);
+  $('job-count').textContent = '（' + recentJobs.length + ' 条）';
+  const list = $('job-articles');
+  list.replaceChildren();
+  for (const a of recentJobs) {
+    const row = document.createElement('div');
+    row.className = 'mini-item';
+    const link = document.createElement('a');
+    link.textContent = a.title;
+    link.href = a.url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    const note = document.createElement('span');
+    note.className = 'mini-meta';
+    note.textContent = a.source + ' · ' + postedLabel(a);
+    row.append(link, note);
+    list.appendChild(row);
+  }
+}
+
 function renderWindowArticles() {
   const box = $('window-articles');
   box.replaceChildren();
@@ -312,9 +340,15 @@ $('copy-list-btn').onclick = async () => {
     const when = [c.event_date ? `活动 ${c.event_date}` : '', c.deadline ? `截止 ${c.deadline}` : ''].filter(Boolean).join('；');
     lines.push(`${i + 1}. 【${cat}｜${a.source}】${a.title}${when ? '（' + when + '）' : ''}\n   原文链接：${a.url}`);
   });
+  if (recentJobs.length) {
+    lines.push('', '## 近 14 天招聘与实习（投递截止待核实）');
+    recentJobs.forEach((a, i) => {
+      lines.push(`${i + 1}. 【${a.source}】${a.title}（${postedLabel(a)}）\n   原文链接：${a.url}`);
+    });
+  }
   try {
     await navigator.clipboard.writeText(lines.join('\n'));
-    showStatus(`✅ 已复制 ${matched.length} 条活动清单到剪贴板，可直接粘贴到微信/飞书！`);
+    showStatus(`已复制 ${matched.length} 条已核验活动和 ${recentJobs.length} 条待核实招聘与实习。`);
   } catch {
     showStatus('浏览器限制了自动复制，请手动选择页面内容复制。', true);
   }
@@ -414,6 +448,7 @@ $('api-push-btn').onclick = async () => {
     if (r.ok) {
       const d = await r.json();
       if (Array.isArray(d.articles)) allArticles = d.articles;
+      renderJobs(d.weekly_preview?.job_ids || []);
       if (d.weekly_preview?.docx_url) $('download-word').href = d.weekly_preview.docx_url;
       renderWindowArticles();
     }

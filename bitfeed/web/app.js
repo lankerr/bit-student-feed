@@ -5,6 +5,7 @@ const states={actionable:'可参加',needs_verification:'待核验',expired:'已
 const sourceStates={ok:'正常',partial:'部分完成',failed:'采集失败',empty:'未取到消息',not_configured:'未配置',unconfigured:'未配置',pending_configuration:'未配置',disabled:'未启用',pending:'待检查',rate_limited:'频控冷却',auth_expired:'授权已过期',auth_missing:'未授权',blocked:'验证受阻',pending_follow:'待关注',follow_failed:'关注失败'};
 const unconfigured=s=>['not_configured','unconfigured','pending_configuration'].includes(s.state)||s.configured===false;
 let articles=[], scope='all', shown=30;
+let jobIds = new Set();
 const today=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
 
 function el(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;}
@@ -23,7 +24,9 @@ function renderPreview(preview){
   const box=$('weekly-preview');box.replaceChildren();const word=$('weekly-word');word.hidden=true;
   if(!preview?.available){box.append(el('p','本期双周预告正在整理，已核验活动仍可在下方查询。'));return;}
   box.append(el('p',preview.period+' · '+countText(preview.verified)+' 条日期已核验信息'));
-  const names={urgent:'本周五前急办',week1:'第一周（周五至下周四）',week2:'第二周（下周五至下下周五）',later:'远期重要预告',additional:'远期补充查阅'};
+  const names={urgent:'窗口前急办',week1:'第一周',week2:'第二周',week3:'延伸时段',later:'远期重要预告',additional:'远期补充查阅'};
+  jobIds = new Set(preview.job_ids || []);
+  if(jobIds.size) box.append(el('p','另有 '+jobIds.size+' 条近 14 天招聘与实习，投递截止待核实。可在下方选择“近期招聘”查看原文。'));
   box.append(el('p',Object.entries(names).map(([key,label])=>label+' '+countText(preview.counts?.[key])+' 条').join(' · ')));
   box.append(el('p','整理时间 '+dateTime(preview.generated_at)+'；具体报名资格、名额和临时调整请核对原文。'));
   try{const url=new URL(preview.docx_url);if(['http:','https:'].includes(url.protocol)&&!url.username&&!url.password&&url.hostname==='212.189.31.226'&&url.pathname==='/weekly/bit-preview-latest.docx'){word.href=url.href;word.hidden=false;}}catch{}
@@ -31,6 +34,7 @@ function renderPreview(preview){
 
 function sourceError(value){const raw=String(value||'');if(/^HTTP [1-5]\d\d$/.test(raw))return raw;const errors={Timeout:'请求超时',ReadTimeout:'读取超时',ConnectTimeout:'连接超时',ConnectionError:'连接失败',JSONDecodeError:'返回格式异常',ValueError:'列表或分页校验未通过'};return errors[raw]||(raw?'请求或解析失败':'');}
 function sourceBoundary(s){
+  if(s.scope==='weread_search')return '最新一篇加同号搜索补收，未索引的次条可能遗漏';
   if(unconfigured(s))return '尚未接入，不计入已覆盖范围';
   if(s.state==='disabled')return s.disabled_reason==='upstream_list_unavailable'?'文章列表未接通，自动请求已暂停；上次返回 200013':'当前未启用';
   if(s.state==='rate_limited')return '上游返回 200013；冷却不保证恢复'+(s.retry_after?'。禁止早于 '+dateTime(s.retry_after*1000)+' 重试':'');
@@ -74,21 +78,40 @@ function sourceEventNote(a){
 }
 function render(){
   const q=$('query').value.trim().toLowerCase(),cat=$('category').value,sort=$('sort').value;
-  let list=articles.filter(a=>(scope==='all'||(scope==='active'?active(a):!a.classification||articleState(a)==='needs_verification'))&&(cat==='all'||a.classification?.category===cat)&&(!q||[a.title,a.source,a.classification?.summary].join(' ').toLowerCase().includes(q)));
+  const inScope = a => {
+    if (scope === 'jobs') return jobIds.has(a.id);
+    if (scope === 'active') return active(a);
+    if (scope === 'pending') return jobIds.has(a.id) || !a.classification || articleState(a) === 'needs_verification';
+    return true;
+  };
+  let list=articles.filter(a=>inScope(a)&&(cat==='all'||(jobIds.has(a.id)?'career':a.classification?.category)===cat)&&(!q||[a.title,a.source,a.classification?.summary].join(' ').toLowerCase().includes(q)));
   const newest=(a,b)=>Number(a.publication_status==='unknown')-Number(b.publication_status==='unknown')||b.published_at-a.published_at;
   const past=a=>['expired','recap'].includes(articleState(a));
-  list.sort((a,b)=>sort==='rank'?Number(past(a))-Number(past(b))||(b.classification?.score??-1)-(a.classification?.score??-1)||newest(a,b):sort==='deadline'?((active(a)&&(a.classification.deadline||a.classification.event_date))||'9999').localeCompare((active(b)&&(b.classification.deadline||b.classification.event_date))||'9999')||newest(a,b):newest(a,b));
+  if (scope === 'jobs' && sort === 'rank') {
+    list.sort((a,b) => b.published_at - a.published_at);
+  } else if (sort === 'rank') {
+    list.sort((a,b) => Number(past(a)) - Number(past(b)) ||
+      (b.classification?.score ?? -1) - (a.classification?.score ?? -1) || newest(a,b));
+  } else if (sort === 'deadline') {
+    const deadline = a => (active(a) && (a.classification.deadline || a.classification.event_date)) || '9999';
+    list.sort((a,b) => deadline(a).localeCompare(deadline(b)) || newest(a,b));
+  } else {
+    list.sort(newest);
+  }
   $('count').textContent=list.length+' 条';$('feed').replaceChildren();
   for(const a of list.slice(0,shown)){
-    const c=a.classification,n=el('article',undefined,'article'),date=el('div',a.date||'日期未注明','article-date');
+    const c=jobIds.has(a.id)?{category:'career'}:a.classification,n=el('article',undefined,'article'),date=el('div',a.date||'日期未注明','article-date');
     date.append(el('small',a.publication_status==='unknown'?'首次收录':'发布'));const body=el('div'),h=el('h3');h.append(link(a.title,a.url));body.append(h);
     const meta=el('div',undefined,'meta');meta.append(el('span',a.source));
     if(String(a.origin||'').includes('server'))meta.append(el('span','服务端采集'));
     meta.append(el('span',c?labels[c.category]||'其他':'待分拣','tag'+(!c?' pending':'')));
-    const state=articleState(a);meta.append(el('span',states[state]||'等待模型分拣',(!c||state==='needs_verification')?'tag pending':state==='recap'?'tag recap':''));body.append(meta);
+    const state=articleState(a);
+    if (jobIds.has(a.id)) meta.append(el('span','投递截止待核实','tag pending'));
+    else meta.append(el('span',states[state]||'等待模型分拣',(!c||state==='needs_verification')?'tag pending':state==='recap'?'tag recap':''));
+    body.append(meta);
     if(c?.summary)body.append(el('p',c.summary,'summary'));
     const event=sourceEventNote(a);if(event)body.append(el('p',event,'event-source'));
-    if(active(a)){body.append(el('p',[c.deadline?'报名截止 '+c.deadline:'',c.event_date?'活动日期 '+c.event_date:''].filter(Boolean).join(' · '),'next'));body.append(el('p','建议：'+c.next_step,'summary'));}
+    if(!jobIds.has(a.id) && active(a)){body.append(el('p',[c.deadline?'报名截止 '+c.deadline:'',c.event_date?'活动日期 '+c.event_date:''].filter(Boolean).join(' · '),'next'));body.append(el('p','建议：'+c.next_step,'summary'));}
     body.append(el('p',bodyNote(a),'verification-note'));n.append(date,body,el('span','↗','arrow'));$('feed').append(n);
   }
   if(!list.length)$('feed').append(el('p',scope==='active'?'当前没有通过来源与日期核验的可参加活动。请查看全部消息或待核验事项。':'没有符合条件的消息。','empty'));

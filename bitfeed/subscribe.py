@@ -5,9 +5,8 @@ community WeRead collectors report as safe), tracked in a persistent state
 file so restarts cannot burst. Quota answers back off exponentially; an
 expired login stops the worker until the operator scans again.
 
-WeRead's ``/api/mp/cover`` returns only the newest article of an account, so
-each poll can discover at most one new article per account; the second and
-later articles of a multi-article push are not visible through this route.
+Cover polls show only the newest article. Selected accounts use periodic
+publisher-checked searches to recover secondary posts in the same call budget.
 """
 from contextlib import contextmanager
 from datetime import datetime
@@ -34,6 +33,8 @@ BODY_BACKOFF = 2 * 3600
 SHELF_REFRESH = 6 * 3600
 FOLLOWS_PER_RUN = 2
 QUIET_AFTER = 14 * 86400
+CAREER_ACCOUNT = "北理就业"
+CAREER_SEARCHES = ("北理就业", "北理就业 招聘", "北理就业 校园招聘", "北理就业 实习", "北理就业 选调", "北理就业 人才引进")
 
 
 def iso(ts):
@@ -208,6 +209,8 @@ class Worker:
 
     def _poll(self, account, record, summary):
         interval = account["interval"]
+        career = account["name"] == CAREER_ACCOUNT
+        search_enabled = career or account["name"].startswith(peer_unions.PREFIX)
         if record.get("peer_body_id"):
             try:
                 page = article_page.parse(self._call(self.session.content, record["last_review"]))
@@ -220,20 +223,26 @@ class Worker:
             record.pop("peer_body_id")
             record["next_due"] = self.clock() + interval
             return
-        if (account["name"].startswith(peer_unions.PREFIX) and record.get("last_review")
-                and self.clock() - record.get("peer_search_at", 0) >= 3 * 86400):
+        search_interval = 6 * 3600 if career else 3 * 86400
+        if (search_enabled and record.get("last_review")
+                and self.clock() - record.get("peer_search_at", 0) >= search_interval):
             # Use one normal poll slot for other recent posts from this publisher.
             # Always return to the latest cover after this search, even on failure.
+            cursor = record.get("search_cursor", 0)
+            query = CAREER_SEARCHES[cursor % len(CAREER_SEARCHES)] if career else None
             try:
-                items = self._call(peer_unions.search_articles, self.session, account, self.clock())
+                items = self._call(peer_unions.search_articles, self.session, account, self.clock(), query)
             except WeReadError as exc:
                 record.update(peer_search_at=self.clock(), last_checked=self.clock(),
                               error=exc.code, state="failed", next_due=self.clock() + 3600)
                 return
             added = self.store.import_peer_search(items)
             now = self.clock()
+            if career:
+                record["search_cursor"] = (cursor + 1) % len(CAREER_SEARCHES)
+            record["search_hits"] = len(items)
             record.update(peer_search_at=now, last_checked=now, last_ok=now, error="", state="ok",
-                          next_due=now + min(8 * 3600, interval))
+                          next_due=now + min(300 if career else 8 * 3600, interval))
             if added:
                 record.update(last_new=now, new_total=record.get("new_total", 0) + added)
             summary["checked"] += 1
@@ -257,7 +266,7 @@ class Worker:
             return
         try:
             url = article_url(review_id=review, book_id=account["book_id"])
-            if account["name"].startswith(peer_unions.PREFIX):
+            if search_enabled:
                 existing = self.store.peer_cover_match(url, account["name"], title, now)
                 if existing:
                     record.update(last_review=review, last_title=title[:120])
@@ -272,6 +281,8 @@ class Worker:
             record.update(state="failed", error="unverified_article:" + str(exc)[:40])
             return
         record.update(last_review=review, last_title=title[:120])
+        if career:
+            record.setdefault("peer_search_at", now)
         if account["name"].startswith(peer_unions.PREFIX):
             record.update(peer_body_id=article_id(url), next_due=now + 300)
         if added:
@@ -318,7 +329,8 @@ class Worker:
         for book_id, record in sorted(self.state["accounts"].items(), key=lambda kv: (kv[1].get("tier", 9), kv[1].get("name", ""))):
             state = record.get("state") or ("pending_follow" if not record.get("followed") else "pending")
             audits.append({"id": "weread-" + book_id, "name": "公众号·" + record.get("name", book_id),
-                "origin": "weread", "scope": "weread_latest", "checked_at": iso(record.get("last_checked")),
+                "origin": "weread", "scope": "weread_search" if "search_hits" in record else "weread_latest",
+                "checked_at": iso(record.get("last_checked")),
                 "last_successful_at": iso(record.get("last_ok")), "state": state,
                 "pages": 1 if record.get("last_checked") else 0, "fetched": int(record.get("new_total", 0)),
                 "count": None, "complete": False, "truncated": False, "error": record.get("error") or ""})

@@ -47,6 +47,10 @@
 .mini-item{padding:12px 0;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:14px;align-items:flex-start}
 .mini-item h4{margin:0 0 4px;font-size:14px;font-weight:600}
 .mini-item h4 a:hover{color:var(--teal)}
+#job-heading{margin-top:24px}
+#job-count{font-size:13px;font-weight:400;color:var(--muted)}
+#job-articles .mini-item{flex-wrap:wrap;gap:6px;font-size:14px}
+#job-articles .mini-item a:hover{text-decoration:underline}
 .mini-meta{font-size:11px;color:var(--muted);display:flex;gap:8px;flex-wrap:wrap}
 .steps-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:14px}
 .step-card{background:var(--paper);border:1px solid var(--line);border-radius:5px;padding:15px 16px}
@@ -76,7 +80,7 @@
     </div>
     <div class="btn-row">
       <a class="btn btn-primary" id="download-word" href="http://212.189.31.226:18780/weekly/bit-preview-latest.docx" target="_blank" rel="noopener">📥 下载最新完整版 Word</a>
-      <button class="btn" id="copy-list-btn" type="button">📋 复制本期活动清单</button>
+      <button class="btn" id="copy-list-btn" type="button">📋 复制活动与招聘清单</button>
     </div>
   </section>
 
@@ -218,7 +222,7 @@
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">
       <div>
         <h2>3. 本期时间窗内的已核验活动实时清单 <span id="window-count" style="font:13px sans-serif;color:var(--muted)"></span></h2>
-        <p class="hint" style="margin-bottom:10px">默认按上方设置自动填入「本周五 → 下下个周五」，也可手动改日期临时挑选题。</p>
+        <p class="hint" style="margin-bottom:10px">日期筛选仅作用于已核验活动。下方招聘清单按最近发布或首次收录时间排列。</p>
       </div>
       <div class="date-filter">
         <label style="font-size:12px;color:var(--muted)">从</label>
@@ -229,6 +233,9 @@
       </div>
     </div>
     <div id="window-articles"><p class="empty">正在读取服务端已核验的活动数据…</p></div>
+    <h2 id="job-heading">近 14 天招聘与实习 <span id="job-count"></span></h2>
+    <p class="hint">投递截止待核实。请点击岗位标题查看招聘单位原文和投递要求。</p>
+    <div id="job-articles" aria-labelledby="job-heading"></div>
   </section>
 
   <section class="panel preview-section" id="feishu-help" style="margin-bottom:48px">

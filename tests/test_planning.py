@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 from bitfeed import digest
 from bitfeed.domain import TZ
-from bitfeed.planning import select, weekly_selection, window
+from bitfeed.planning import collect_pool, recent_jobs, select, select_from_pool, weekly_selection, window
+from bitfeed.push_config import DEFAULTS
 from bitfeed.store import Store
 
 
@@ -35,19 +36,19 @@ class PlanningTest(unittest.TestCase):
         }
 
     def test_tuesday_covers_this_friday_through_two_fridays_out(self):
-        span = window(self.now)
+        span = window(self.now, cfg=DEFAULTS)
         self.assertEqual((span["start"], span["end"]), ("2026-11-27", "2026-12-11"))
         self.assertEqual(span["weeks"][0], {"key": "week1", "start": "2026-11-27", "end": "2026-12-03"})
         self.assertEqual(span["weeks"][1], {"key": "week2", "start": "2026-12-04", "end": "2026-12-11"})
         # Year rollover check: Tuesday 2026-12-22 -> 2026-12-25 (Fri) .. 2027-01-08 (Fri)
-        year = window(datetime(2026, 12, 22, 9, tzinfo=TZ).timestamp())
+        year = window(datetime(2026, 12, 22, 9, tzinfo=TZ).timestamp(), cfg=DEFAULTS)
         self.assertEqual((year["start"], year["end"]), ("2026-12-25", "2027-01-08"))
 
     def test_monday_through_friday_keep_same_friday_and_weekend_rolls_to_next_friday(self):
         for day in (23, 24, 25, 26, 27):
-            span = window(datetime(2026, 11, day, 12, tzinfo=TZ).timestamp())
+            span = window(datetime(2026, 11, day, 12, tzinfo=TZ).timestamp(), cfg=DEFAULTS)
             self.assertEqual((span["start"], span["end"]), ("2026-11-27", "2026-12-11"))
-        sat = window(datetime(2026, 11, 28, 12, tzinfo=TZ).timestamp())
+        sat = window(datetime(2026, 11, 28, 12, tzinfo=TZ).timestamp(), cfg=DEFAULTS)
         self.assertEqual((sat["start"], sat["end"]), ("2026-12-04", "2026-12-18"))
 
     def test_old_post_and_all_calendar_boundaries_are_kept(self):
@@ -90,6 +91,33 @@ class PlanningTest(unittest.TestCase):
         _, g = select([job], self.now)
         self.assertEqual([a["id"] for a in g["leads"]], ["job-lead"])
         self.assertEqual(sum(len(g[k]) for k in g if k != "leads"), 0)
+        self.assertIsNone(recent_jobs(g)[0]["deadline"])
+        self.assertNotIn("2026-12-05", recent_jobs(g)[0]["when"])
+
+    def test_undated_recruitment_uses_publication_not_activity_window(self):
+        def opening(title, age=2, **extra):
+            item = self.item(title, None, published_days_ago=age, source="北理就业")
+            return dict(item, classification=None, **extra)
+        items = [
+            opening("招聘｜研究所校园招聘", 14),
+            opening("实习 | 开发岗", publication_status="unknown"),
+            opening("招聘｜过期前的旧推文", 15),
+            opening("招聘 | 已撤回", body_status="deleted"),
+            opening("就业服务活动回顾"),
+            opening("新闻 | 校园招聘会成功举办"),
+            opening("招聘 | 列表过期", source_expiry=int(self.now) - 1),
+            self.item("有期限的招聘", None, "2026-11-29", source="北理就业", published_days_ago=2),
+            self.item("过期的招聘", None, "2026-11-23", source="北理就业", published_days_ago=1),
+        ]
+        pool = collect_pool(items, self.now)
+        report = digest.build(pool=pool + pool, cfg=DEFAULTS, now=self.now, use_model=False)
+        self.assertEqual(report["article_ids"], ["有期限的招聘"])
+        jobs = recent_jobs(report["groups"])
+        self.assertEqual([a["title"] for a in jobs], ["实习 | 开发岗", "招聘｜研究所校园招聘"])
+        self.assertIn("首次收录", jobs[0]["when"])
+        self.assertIn("投递截止待核实", digest.card(report, "https://example.org/test.docx"))
+        _, later = select_from_pool(pool, self.now + 15 * 86400, cfg=DEFAULTS)
+        self.assertEqual(recent_jobs(later), [])
 
     def test_clock_time_and_exact_official_end_override_day_only_claims(self):
         noon = datetime(2026, 11, 24, 12, tzinfo=TZ).timestamp()
@@ -228,7 +256,7 @@ class PlanningTest(unittest.TestCase):
             )
             folder = Path(tmp) / "weekly"
             with patch("bitfeed.feishu.send", side_effect=AssertionError("preview must not send")):
-                summary = digest.write_preview(store, now=self.now, use_model=False, directory=folder)
+                summary = digest.write_preview(store, now=self.now, use_model=False, directory=folder, cfg=DEFAULTS)
             self.assertEqual(summary["verified"], 1)
             self.assertEqual(summary["period"], "2026-11-27至2026-12-11")
             self.assertTrue((folder / "bit-preview-latest.docx").is_file())

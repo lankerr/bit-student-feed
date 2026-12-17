@@ -10,6 +10,7 @@ import zipfile
 
 from bitfeed import alerts, digest
 from bitfeed.domain import TZ
+from bitfeed.push_config import DEFAULTS
 from bitfeed.store import Store
 from bitfeed.subscribe import Worker, ping_session
 from test_weread import HTTP, Response
@@ -102,6 +103,32 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(sorted(r["url"] for r in rows), ["https://mp.weixin.qq.com/s/OECV7K2xG9GXr3g5l_mg",
                                                           "https://mp.weixin.qq.com/s/abcdefgh12"])
         self.assertEqual({r["publication_status"] for r in rows}, {"unknown"})
+
+    def test_career_search_recovers_secondary_posts_without_duplicating_cover(self):
+        now = int(self.clock())
+        self.registry.write_text(json.dumps({"accounts": [ACCOUNTS["accounts"][0]]}), encoding="utf8")
+        head = {"reviewId": JOB + "_Cover12345", "title": "选调公告"}
+        self.worker({"/web/shelf/sync": Response({"books": [{"bookId": JOB}]}),
+                     "/api/mp/cover": Response(head)}).run(calls=2, bodies=0)
+        url = "https://mp.weixin.qq.com/s?__biz=Mzg5ODcwMTAyMA%3D%3D&mid=12345&idx="
+        rows = [{"title": title, "doc_url": url + str(idx), "date": now - 60}
+                for idx, title in enumerate(["选调公告", "招聘 | 甲", "招聘 | 乙", "招聘 | 丙", "招聘 | 丁"], 1)]
+        rows += [rows[1], dict(rows[2], doc_url=url.replace("Mzg5", "MjM5") + "6")]
+        search = Response({"content": {"ret": 0, "data": [{"items": rows}]}})
+        route = "/web/wx_search_broker_proxy"
+        self.clock.now += 7 * 3600
+        result = self.worker({"/web/shelf/sync": Response({"books": [{"bookId": JOB}]}),
+                              route: search}).run(calls=2, bodies=0)
+        self.assertEqual(result["new"], 4)
+        self.assertEqual(len(self.store.public_articles()), 5)
+        self.assertEqual(self.state()["accounts"][JOB]["search_cursor"], 1)
+        self.clock.now += 301
+        self.worker({"/api/mp/cover": Response(head)}).run(calls=1, bodies=0)
+        self.assertEqual([c[1] for c in self.http.calls], ["/api/mp/cover"])
+        self.clock.now += 7 * 3600
+        rerun = self.worker({"/web/shelf/sync": Response({"books": [{"bookId": JOB}]}),
+                             route: search}).run(calls=2, bodies=0)
+        self.assertEqual(rerun["new"], 0)
 
     def test_picture_post_stops_consuming_body_slots(self):
         now = int(self.clock.now)
@@ -294,7 +321,11 @@ class DigestAlertTest(unittest.TestCase):
         with zipfile.ZipFile(files[0]) as archive:
             document = archive.read("word/document.xml").decode("utf-8")
             rels = archive.read("word/_rels/document.xml.rels").decode("utf-8")
-        self.assertNotIn("本周新上的校园招聘", document)
+        self.assertIn("本周新上的校园招聘", document)
+        self.assertIn("投递截止待核实", document)
+        self.assertIn("本周新上的校园招聘", text)
+        self.assertNotIn("一个多月前的校园招聘", document)
+        self.assertNotIn("三天后截止的校园招聘", document)
         self.assertIn("未列入有效活动清单", document)
         self.assertIn("本周五前即将截止/举办", document)
         self.assertIn("编辑复核提示", document)
@@ -339,10 +370,10 @@ class DigestAlertTest(unittest.TestCase):
                 mock.patch.object(digest, "_editor", return_value=({}, "", "skipped")):
             send(self.store, "legacy", ["old article", "weekly:2026-11-11"])
             with mock.patch.object(digest, "build", side_effect=AssertionError("already delivered")):
-                self.assertTrue(digest.send(self.store, now=tuesday-1)["duplicate"])
-            self.assertFalse(digest.send(self.store, now=tuesday)["duplicate"])
+                self.assertTrue(digest.send(self.store, now=tuesday-1, cfg=DEFAULTS)["duplicate"])
+            self.assertFalse(digest.send(self.store, now=tuesday, cfg=DEFAULTS)["duplicate"])
             with mock.patch.object(digest, "build", side_effect=AssertionError("already delivered")):
-                self.assertTrue(digest.send(self.store, now=tuesday+86400)["duplicate"])
+                self.assertTrue(digest.send(self.store, now=tuesday+86400, cfg=DEFAULTS)["duplicate"])
             self.assertEqual(post.call_count, 2)
             self.assertEqual(int(self.store.metadata()["digest:window_end"]), tuesday)
 

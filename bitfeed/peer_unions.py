@@ -27,27 +27,37 @@ def eligibility(body):
     return "外校资格待确认"
 
 
-def search_articles(session, account, now):
-    name = account["name"][len(PREFIX):]
+def search_articles(session, account, now, query_text=None):
+    """Read public search hits, keeping only articles from this registered publisher."""
+    name = query_text or account["name"].removeprefix(PREFIX)
     payload = session.call("POST", "/web/wx_search_broker_proxy",
                            body={"query": name, "offset": 0, "searchcookies": ""})
     content = payload.get("content") or {}
-    if content.get("ret") != 0 or not isinstance(content.get("data"), list):
+    if not isinstance(content, dict) or content.get("ret") != 0 or not isinstance(content.get("data"), list):
         raise WeReadError("peer_search_unavailable")
     articles = {}
     for block in content["data"]:
-        for result in block.get("items", []):
+        if not isinstance(block, dict) or not isinstance(block.get("items"), list):
+            continue
+        for result in block["items"]:
+            if not isinstance(result, dict) or not isinstance(result.get("doc_url"), str):
+                continue
             url = html.unescape(result.get("doc_url") or "")
-            parsed = urlsplit(url)
+            try:
+                parsed = urlsplit(url)
+                normalized = normalize_url(url)
+            except ValueError:
+                continue
             query = parse_qs(parsed.query)
-            if parsed.hostname != "mp.weixin.qq.com" or query.get("__biz") != [account["fakeid"]] or not query.get("mid"):
+            if (parsed.hostname != "mp.weixin.qq.com" or parsed.path != "/s"
+                    or query.get("__biz") != [account["fakeid"]] or len(query.get("mid", [])) != 1
+                    or not query["mid"][0].isdigit() or not query.get("idx", ["1"])[0].isdigit()):
                 continue
             date = result.get("date")
             title = _plain(result.get("title"))
             if not isinstance(date, int) or not now - 35 * 86400 <= date <= now or not title:
                 continue
-            url = normalize_url(url)
-            articles[url] = dict(url=url, title=title, digest=_plain(result.get("desc"))[:500],
+            articles[normalized] = dict(url=normalized, title=title, digest=_plain(result.get("desc"))[:500],
                                  published_at=date, origin="weread", source=account["name"], kind="wechat")
     return sorted(articles.values(), key=lambda item: -item["published_at"])
 

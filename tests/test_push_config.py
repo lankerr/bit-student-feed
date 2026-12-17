@@ -20,9 +20,11 @@ from bitfeed.store import Store
 
 
 class PushConfigTest(unittest.TestCase):
-    def test_repo_default_toml_is_valid_and_matches_biweekly_tuesday(self):
+    def test_repo_schedule_is_valid_and_builtin_defaults_are_biweekly_tuesday(self):
         cfg, source = load_config()
         self.assertEqual(source, "local")
+        self.assertEqual(set(cfg), set(DEFAULTS))
+        cfg = load_toml_text("")
         self.assertTrue(cfg["enabled"])
         self.assertEqual(cfg["every_n_weeks"], 2)
         self.assertEqual(cfg["push_weekday"], 2)
@@ -93,7 +95,7 @@ class PushConfigTest(unittest.TestCase):
 
         cfg, src = load_config(sync_remote=True, session=BadStatusHTTP())
         self.assertEqual(src, "local_fallback")
-        self.assertEqual(cfg["every_n_weeks"], 2)
+        self.assertEqual(cfg, load_config()[0])
 
     def test_digest_send_respects_biweekly_schedule_and_deduplicates_same_cycle(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -118,15 +120,15 @@ class PushConfigTest(unittest.TestCase):
             with patch.dict(os.environ, env), patch.object(digest, "SITE_DIR", site_dir):
                 # Off-week Tuesday skips without sending when enforce_schedule=True
                 off_ts = datetime(2026, 12, 1, 9, 5, tzinfo=TZ).timestamp()
-                skipped = digest.send(store, now=off_ts, use_model=False, enforce_schedule=True)
+                skipped = digest.send(store, now=off_ts, use_model=False, enforce_schedule=True, cfg=DEFAULTS)
                 self.assertEqual(skipped["state"], "skipped_schedule")
 
                 # Active Tuesday sends once, then deduplicates at 09:30
                 t1 = datetime(2026, 11, 24, 9, 0, tzinfo=TZ).timestamp()
                 t2 = datetime(2026, 11, 24, 9, 30, tzinfo=TZ).timestamp()
                 with patch("bitfeed.feishu.requests.Session", return_value=http):
-                    first = digest.send(store, now=t1, use_model=False, enforce_schedule=True)
-                    second = digest.send(store, now=t2, use_model=False, enforce_schedule=True)
+                    first = digest.send(store, now=t1, use_model=False, enforce_schedule=True, cfg=DEFAULTS)
+                    second = digest.send(store, now=t2, use_model=False, enforce_schedule=True, cfg=DEFAULTS)
                 self.assertEqual(first["state"], "sent")
                 self.assertTrue(second["duplicate"])
                 self.assertEqual(http.calls, 1)
@@ -167,6 +169,7 @@ class PushConfigTest(unittest.TestCase):
             now_ts = datetime(2026, 11, 24, 9, 10, tzinfo=TZ).timestamp()
             with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary_md)}):
                 res = run_github_push(
+                    config_path=tmp_path / "missing-use-defaults.toml",
                     source_url=str(pool_file),
                     action="preview_only",
                     output_dir=str(tmp_path / "out"),
