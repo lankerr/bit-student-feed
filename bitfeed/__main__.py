@@ -133,7 +133,7 @@ def main():
             print(json.dumps(out, ensure_ascii=False))
             return 0
         if not args.force:
-            prior = feishu.week_receipt(store, mode, sched["cycle_key"])
+            prior = feishu.week_receipt(store, mode, sched["cycle_key"], cycle_days=7 * cfg["every_n_weeks"])
             if prior and prior != "rejected":
                 out = {"state": prior, "duplicate": True, "week_start": sched["cycle_key"], "config_source": cfg_source}
                 print(json.dumps(out, ensure_ascii=False))

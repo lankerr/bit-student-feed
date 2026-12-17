@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 import zipfile
 
-from bitfeed import alerts, digest
+from bitfeed import alerts, digest, feishu
 from bitfeed.domain import TZ
 from bitfeed.push_config import DEFAULTS
 from bitfeed.store import Store
@@ -310,9 +310,9 @@ class DigestAlertTest(unittest.TestCase):
             result = digest.send(self.store, "test", ask=ask)
         self.assertEqual(result["model"], "ok")
         self.assertEqual(calls, ["BITFEED_WEEKLY_V1", "BITFEED_WEEKLY_SUMMARY_V1"])
-        text = send.call_args.kwargs["json"]["card"]["body"]["elements"][0]["content"]
+        text = feishu.preview([json.loads(send.call_args.kwargs["data"])["card"]["body"]["elements"]])
         self.assertIn("本周重点是奖学金申请。", text)
-        self.assertTrue(any(h in text for h in ("第一周（本周五至下周四）", "第二周（下周五至下下周五）", "本周五前即将截止/举办")))
+        self.assertTrue(any(h in text for h in ("活动 · ", "近期截止或举办")))
         self.assertIn("费振勇奖学金评选的通知", text)
         self.assertNotIn("秋日的校园", text)
         files = list((Path(self.tmp.name) / "site" / "weekly").glob("bit-weekly-*.docx"))
@@ -353,7 +353,7 @@ class DigestAlertTest(unittest.TestCase):
             self.assertNotIn("digest:window_end", self.store.metadata())
             with mock.patch("requests.Session.post", return_value=Response({"code": 0})) as send:
                 digest.send(self.store, "test", ask=broken)
-        self.assertIn("未能参与", send.call_args.kwargs["json"]["card"]["body"]["elements"][0]["content"])
+        self.assertIn("未能参与", feishu.preview([json.loads(send.call_args.kwargs["data"])["card"]["body"]["elements"]]))
         self.assertIn("digest:window_end", self.store.metadata())
         again = digest.build(self.store, use_model=False)
         main=[a['title'] for key,rows in again['groups'].items() if key!='leads' for a in rows]

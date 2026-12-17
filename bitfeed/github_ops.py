@@ -10,7 +10,7 @@ import requests
 
 from . import digest, feishu
 from .domain import TZ
-from .planning import collect_pool
+from .planning import collect_pool, recent_jobs
 from .push_config import describe_schedule, load_config, schedule_due, upcoming_runs
 
 
@@ -146,7 +146,9 @@ def run_github_push(
     docx_path = out / docx_name
     digest.write_docx(report, docx_path)
     docx_url = _derive_docx_url(source_url)
-    card_md = digest.card(report, docx_url)
+    pages = digest.card_pages(report, docx_url)
+    card_md = feishu.preview(pages)
+    job_count = len(recent_jobs(report["groups"]))
     (out / "preview.md").write_text(card_md, encoding="utf-8")
 
     delivery = {"state": "preview_only", "detail": ""}
@@ -159,7 +161,7 @@ def run_github_push(
         else:
             delivery = feishu.send_direct(
                 webhook,
-                card_md,
+                pages,
                 report["title"],
                 signing_secret=signing_secret,
                 session=session,
@@ -178,6 +180,7 @@ def run_github_push(
         "",
         f"- **本期统计范围**：`{report['period']}`",
         f"- **已核验活动总数**：`{len(report['article_ids'])}` 条（数据源：`{data_source}`）",
+        f"- **近期招聘与实习** {job_count} 条，飞书卡片共 {len(pages)} 张",
         f"- **下载完整版 Word**：请滑动到本页面最下方 **Artifacts** 区域，点击下载 **`学术先锋号活动汇总-Word版`**",
         *(["- **提示**：" + delivery["detail"]] if delivery.get("detail") else []),
         "",
@@ -200,6 +203,8 @@ def run_github_push(
         "detail": delivery.get("detail", ""),
         "period": report["period"],
         "items": len(report["article_ids"]),
+        "jobs": job_count,
+        "cards": len(pages),
         "docx_path": str(docx_path),
         "data_source": data_source,
     }

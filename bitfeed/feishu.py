@@ -34,15 +34,74 @@ def _webhook(prefix):
     return validate_webhook_url(webhook)
 
 
+# Leave room for a signature, page number and any JSON escaping on the wire.
+MAX_WEBHOOK_BYTES = 20_000
+PAGE_BUDGET = MAX_WEBHOOK_BYTES - 300
+
+
+def _encode(payload):
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
 def _card(title, markdown, template="blue"):
+    elements = [{"tag": "markdown", "content": markdown}] if isinstance(markdown, str) else markdown
     return {
         "msg_type": "interactive",
         "card": {
             "schema": "2.0",
             "header": {"template": template, "title": {"tag": "plain_text", "content": title}},
-            "body": {"elements": [{"tag": "markdown", "content": markdown[:12000]}]},
+            "body": {"elements": elements},
         },
     }
+
+
+def _panel(heading, lines, expanded):
+    return {
+        "tag": "collapsible_panel",
+        "expanded": expanded,
+        "header": {
+            "title": {"tag": "plain_text", "content": f"{heading} · {len(lines)} 条"},
+            "icon": {"tag": "standard_icon", "token": "down-small-ccm_outlined"},
+            "icon_position": "right",
+            "icon_expanded_angle": -180,
+        },
+        "elements": [{"tag": "markdown", "content": "\n".join(lines)}],
+    }
+
+
+def paginate(title, intro, sections):
+    """Split only between whole links. Measure the same UTF-8 JSON that the bot receives."""
+    first = {"tag": "markdown", "content": intro}
+    pages = [[first]]
+    for heading, lines, expanded in sections:
+        pending = []
+        for line in lines:
+            panel = _panel(heading, pending + [line], expanded)
+            if len(_encode(_card(title, pages[-1] + [panel]))) > PAGE_BUDGET:
+                if pending:
+                    pages[-1].append(_panel(heading, pending, expanded))
+                if len(pages[-1]) == 1:
+                    raise ValueError("单条链接超出飞书卡片容量")
+                pages.append([first])
+                pending = []
+                if len(_encode(_card(title, [first, _panel(heading, [line], expanded)]))) > PAGE_BUDGET:
+                    raise ValueError("单条链接超出飞书卡片容量")
+            pending.append(line)
+        if pending:
+            pages[-1].append(_panel(heading, pending, expanded))
+    return pages
+
+
+def preview(pages):
+    """Expand every group for dry runs, text previews and GitHub summaries."""
+    rendered = []
+    for page in pages:
+        parts = [page[0]["content"]]
+        for panel in page[1:]:
+            parts.append("**" + panel["header"]["title"]["content"] + "**")
+            parts.append(panel["elements"][0]["content"])
+        rendered.append("\n\n".join(parts))
+    return "\n\n---\n\n".join(rendered)
 
 
 def _sign_with_secret(payload, secret):
@@ -92,6 +151,45 @@ def week_receipt(store, mode, start, cycle_days=14):
         return _week_receipt(conn, target, "weekly:" + start, start, cycle_days=cycle_days)
 
 
+def _bodies(title, content, secret):
+    # Existing simple notifications still accept a single Markdown string.
+    pages = [content] if isinstance(content, str) else content
+    if not pages:
+        raise ValueError("飞书卡片不能为空")
+    bodies = []
+    for index, page in enumerate(pages, 1):
+        suffix = f" · {index}/{len(pages)}" if len(pages) > 1 else ""
+        body = _encode(_sign_with_secret(_card(title + suffix, page), secret))
+        if len(body) > MAX_WEBHOOK_BYTES:
+            raise ValueError("飞书请求超出 20 KB")
+        bodies.append(body)
+    return bodies
+
+
+def _post_cards(webhook, bodies, session=None):
+    http = session or requests.Session()
+    for index, body in enumerate(bodies):
+        if index:
+            time.sleep(0.3)
+        try:
+            response = http.post(
+                webhook, data=body, headers={"Content-Type": "application/json; charset=utf-8"},
+                timeout=(10, 30), allow_redirects=False,
+            )
+            result = response.json()
+            code = result.get("code") if isinstance(result, dict) else None
+            if type(code) is int and code == 0 and response.status_code == 200:
+                continue
+            rejected = type(code) is int and code != 0 and response.status_code < 500
+            detail = f"HTTP {response.status_code}, Feishu code {code if type(code) is int else 'unavailable'}"
+        except (requests.RequestException, ValueError) as exc:
+            rejected, detail = False, type(exc).__name__
+        # Never replay earlier pages automatically if a later page failed.
+        state = "rejected" if rejected and index == 0 else "unknown"
+        return {"state": state, "detail": f"{index}/{len(bodies)} confirmed, {detail}", "cards_sent": index}
+    return {"state": "sent", "detail": "", "cards_sent": len(bodies)}
+
+
 def send(
     store,
     markdown,
@@ -111,7 +209,8 @@ def send(
         if week_start
         else hashlib.sha256(json.dumps([mode, sorted(article_ids)], ensure_ascii=False).encode()).hexdigest()
     )
-    payload = _sign(_card(title or ("北理消息汇总" + (" · 测试" if mode == "test" else "")), markdown), prefix)
+    title = title or ("北理消息汇总" + (" · 测试" if mode == "test" else ""))
+    bodies = _bodies(title, markdown, os.getenv(prefix + "_SIGNING_SECRET", ""))
     with store.connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         if week_start:
@@ -127,25 +226,8 @@ def send(
         if publish_attachment:
             publish_attachment()
         conn.execute("INSERT OR REPLACE INTO deliveries VALUES(?,?,?,?,?)", (target, batch, "sending", now_iso(), ""))
-    detail = ""
-    try:
-        response = (session or requests.Session()).post(
-            webhook, json=payload, timeout=(10, 30), allow_redirects=False
-        )
-        result = response.json()
-        if isinstance(result, dict) and type(result.get("code")) is int:
-            state = (
-                "sent"
-                if response.status_code == 200 and result["code"] == 0
-                else ("rejected" if result["code"] != 0 and response.status_code < 500 else "unknown")
-            )
-        else:
-            state = "unknown"
-        if state != "sent":
-            code = result.get("code") if isinstance(result, dict) else None
-            detail = f"HTTP {response.status_code}, Feishu code {code if type(code) is int else 'unavailable'}"
-    except (requests.RequestException, ValueError):
-        state = "unknown"  # The remote bot might have received it. Never blindly resend.
+    delivery = _post_cards(webhook, bodies, session)
+    state, detail = delivery["state"], delivery["detail"]
     with store.connection() as conn:
         conn.execute(
             "UPDATE deliveries SET state=?,updated_at=?,detail=? WHERE target_hash=? AND batch_id=?",
@@ -158,26 +240,13 @@ def send(
             )
             if window_end is not None:
                 conn.execute("INSERT OR REPLACE INTO meta VALUES('digest:window_end', ?)", (str(window_end),))
-    return {"state": state, "duplicate": False, "batch_id": batch, "detail": detail}
+    return {**delivery, "duplicate": False, "batch_id": batch}
 
 
 def send_direct(webhook, markdown, title, *, signing_secret="", session=None):
     """Send a stateless card via explicit webhook (used by GitHub Actions workflows)."""
     valid_hook = validate_webhook_url(webhook)
-    payload = _sign_with_secret(_card(title, markdown), signing_secret)
-    try:
-        response = (session or requests.Session()).post(
-            valid_hook, json=payload, timeout=(10, 30), allow_redirects=False
-        )
-        result = response.json()
-        if isinstance(result, dict) and type(result.get("code")) is int:
-            if response.status_code == 200 and result["code"] == 0:
-                return {"state": "sent", "detail": ""}
-            state = "rejected" if response.status_code < 500 else "unknown"
-            return {"state": state, "detail": f"HTTP {response.status_code}, Feishu code {result['code']}"}
-        return {"state": "unknown", "detail": f"HTTP {response.status_code}"}
-    except (requests.RequestException, ValueError) as exc:
-        return {"state": "unknown", "detail": type(exc).__name__}
+    return _post_cards(valid_hook, _bodies(title, markdown, signing_secret), session)
 
 
 def alert(title, markdown, template="orange", session=None):
