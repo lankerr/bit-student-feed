@@ -28,10 +28,18 @@ def eligibility(body):
 
 
 def search_articles(session, account, now, query_text=None):
-    """Read public search hits, keeping only articles from this registered publisher."""
+    """Return one page for callers that do not need a continuation."""
+    return search_page(session, account, now, query_text)[0]
+
+
+def search_page(session, account, now, query_text=None, continuation=None):
+    """Page through this search only. Never persist or log the server's continuation."""
     name = query_text or account["name"].removeprefix(PREFIX)
-    payload = session.call("POST", "/web/wx_search_broker_proxy",
-                           body={"query": name, "offset": 0, "searchcookies": ""})
+    request = {"query": name, "offset": 0, "searchcookies": ""}
+    if continuation:
+        offset, search_id, token = continuation
+        request.update(offset=offset, searchid=search_id, searchcookies=token)
+    payload = session.call("POST", "/web/wx_search_broker_proxy", body=request)
     content = payload.get("content") or {}
     if not isinstance(content, dict) or content.get("ret") != 0 or not isinstance(content.get("data"), list):
         raise WeReadError("peer_search_unavailable")
@@ -59,7 +67,13 @@ def search_articles(session, account, now, query_text=None):
                 continue
             articles[normalized] = dict(url=normalized, title=title, digest=_plain(result.get("desc"))[:500],
                                  published_at=date, origin="weread", source=account["name"], kind="wechat")
-    return sorted(articles.values(), key=lambda item: -item["published_at"])
+    next_offset, search_id, token = content.get("offset"), content.get("searchID"), content.get("cookies")
+    next_page = None
+    if (content.get("continueFlag") == 1 and type(next_offset) is int and next_offset > request["offset"]
+            and type(search_id) in (str, int) and search_id and len(str(search_id)) <= 256
+            and isinstance(token, str) and 0 < len(token) <= 16384):
+        next_page = next_offset, search_id, token
+    return sorted(articles.values(), key=lambda item: -item["published_at"]), next_page
 
 
 def _plain(value):

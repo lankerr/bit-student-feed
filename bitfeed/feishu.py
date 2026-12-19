@@ -182,6 +182,9 @@ def _post_cards(webhook, bodies, session=None):
                 continue
             rejected = type(code) is int and code != 0 and response.status_code < 500
             detail = f"HTTP {response.status_code}, Feishu code {code if type(code) is int else 'unavailable'}"
+        except requests.ConnectTimeout:
+            # Connection was never established. Only a failure before page one can be retried.
+            rejected, detail = True, "ConnectTimeout"
         except (requests.RequestException, ValueError) as exc:
             rejected, detail = False, type(exc).__name__
         # Never replay earlier pages automatically if a later page failed.

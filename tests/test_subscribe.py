@@ -12,7 +12,7 @@ from bitfeed import alerts, digest, feishu
 from bitfeed.domain import TZ
 from bitfeed.push_config import DEFAULTS
 from bitfeed.store import Store
-from bitfeed.subscribe import Worker, ping_session
+from bitfeed.subscribe import CAREER_SEARCHES, Stop, Worker, ping_session
 from test_weread import HTTP, Response
 
 ACCOUNTS = {"accounts": [
@@ -129,6 +129,101 @@ class WorkerTest(unittest.TestCase):
         rerun = self.worker({"/web/shelf/sync": Response({"books": [{"bookId": JOB}]}),
                              route: search}).run(calls=2, bodies=0)
         self.assertEqual(rerun["new"], 0)
+
+    def test_career_rotation_moves_past_bad_search_but_respects_quota(self):
+        from bitfeed.weread import WeReadError
+        worker = self.worker({})
+        worker.session = mock.Mock()
+        worker.state = worker._load_state()
+        worker.calls_left = 3
+        account = dict(ACCOUNTS["accounts"][0], interval=3600, book_id=JOB)
+        record = {"last_review": "cover", "search_cursor": 0}
+        summary = {"new": 0, "checked": 0}
+        worker.session.call.side_effect = [
+            {"content": {"ret": 1}},
+            {"content": {"ret": 0, "data": []}},
+            WeReadError("quota", "rate_limited"),
+        ]
+        worker._poll(account, record, summary)
+        self.assertEqual((record["search_cursor"], record["state"]), (1, "failed"))
+        self.clock.now += 7 * 3600
+        worker._poll(account, record, summary)
+        self.assertEqual((record["search_cursor"], record["state"]), (2, "ok"))
+        self.clock.now += 7 * 3600
+        with self.assertRaisesRegex(Stop, "rate_limited"):
+            worker._poll(account, record, summary)
+        self.assertEqual(record["search_cursor"], 2)
+        queries = [v.kwargs["body"]["query"] for v in worker.session.call.call_args_list]
+        self.assertEqual(queries, list(CAREER_SEARCHES[:3]))
+        self.assertGreater(worker.state["limits"]["cooldown_until"], self.clock())
+
+    def test_career_year_phrase_follows_the_recruitment_cycle_and_wraps(self):
+        for month, year in ((6, 2026), (7, 2027), (12, 2027)):
+            worker = self.worker({})
+            self.clock.now = datetime(2026, month, 3, 12, tzinfo=TZ).timestamp()
+            worker.session = mock.Mock()
+            worker.state = worker._load_state()
+            worker.calls_left = 1
+            worker.session.call.return_value = {"content": {"ret": 0, "data": []}}
+            record = {"last_review": "cover", "search_cursor": len(CAREER_SEARCHES) - 1}
+            account = dict(ACCOUNTS["accounts"][0], interval=3600, book_id=JOB)
+            worker._poll(account, record, {"checked": 0, "new": 0})
+            self.assertEqual(worker.session.call.call_args.kwargs["body"]["query"], f"北理就业 {year}年度校园招聘")
+            self.assertEqual(record["search_cursor"], 0)
+
+    def test_career_continuations_keep_secondary_links_and_respect_schedule_budget(self):
+        from bitfeed.weread import WeReadError
+        url = "https://mp.weixin.qq.com/s?__biz=Mzg5ODcwMTAyMA%3D%3D&mid=12345&idx="
+
+        def result(indices, offset):
+            rows = [{"doc_url": url+str(idx), "date": int(self.clock()) - 3600,
+                     "title": f"招聘｜第{idx}家公司"} for idx in indices]
+            return {"content": {"ret": 0, "continueFlag": 1, "offset": offset,
+                                "searchID": "sample-search", "cookies": "opaque-test-token", "data": [{"items": rows}]}}
+
+        account = dict(ACCOUNTS["accounts"][0], interval=3600, book_id=JOB)
+        worker = self.worker({})
+        worker.session = mock.Mock()
+        worker.state = worker._load_state()
+        worker.calls_left = 3
+        record = {"last_review": "cover"}
+        summary = {"new": 0, "checked": 0}
+        worker.session.call.side_effect = [result([2], 18), result([2, 3], 33), result([4, 5], 48)]
+        worker._poll(account, record, summary)
+        self.assertEqual(summary, {"new": 4, "checked": 1})
+        self.assertEqual((record["search_hits"], record["search_pages"], record["search_cursor"]), (4, 3, 1))
+        self.assertNotIn("opaque-test-token", json.dumps(record))
+        bodies = [c.kwargs["body"] for c in worker.session.call.call_args_list]
+        self.assertEqual([b["offset"] for b in bodies], [0, 18, 33])
+        self.assertEqual([b.get("searchid") for b in bodies], [None, "sample-search", "sample-search"])
+        self.assertNotIn("sample-search", json.dumps(record))
+        self.assertEqual([b["searchcookies"] for b in bodies], ["", "opaque-test-token", "opaque-test-token"])
+        self.assertEqual(worker.calls_left, 0)
+        report = digest.build(self.store, now=self.clock(), use_model=False)
+        card = digest.card(report, "https://example.org/check.docx")
+        for idx in range(2, 6):
+            self.assertEqual(card.count(url + str(idx)), 1)
+        # A later-page quota stop preserves all articles already stored.
+        self.clock.now += 7 * 3600
+        worker.calls_left = 3
+        worker.session.call.side_effect = [result([6], 18), WeReadError("quota", "rate_limited")]
+        with self.assertRaisesRegex(Stop, "rate_limited"):
+            worker._poll(account, record, summary)
+        self.assertEqual(len(self.store.public_articles()), 5)
+        self.assertEqual(record["search_cursor"], 2)
+        self.assertGreater(worker.state["limits"]["cooldown_until"], self.clock())
+
+    def test_search_ends_on_stale_offset_and_does_not_request_an_extra_page(self):
+        for budget, offsets in ((1, [0]), (3, [0, 18])):
+            worker = self.worker({})
+            worker.session = mock.Mock()
+            worker.state = worker._load_state()
+            worker.calls_left = budget
+            account = dict(ACCOUNTS["accounts"][0], interval=3600, book_id=JOB)
+            worker.session.call.return_value = {"content": {"ret": 0, "data": [], "offset": 18,
+                                                             "searchID": "test-search", "cookies": "test", "continueFlag": 1}}
+            worker._poll(account, {"last_review": "cover"}, {"new": 0, "checked": 0})
+            self.assertEqual([c.kwargs["body"]["offset"] for c in worker.session.call.call_args_list], offsets)
 
     def test_picture_post_stops_consuming_body_slots(self):
         now = int(self.clock.now)

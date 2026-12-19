@@ -171,7 +171,7 @@ def run_github_push(
         "preview_only": "✅ **活动预览与 Word 文档已生成（未发送飞书群）**",
         "sent": "✅ **已成功推送至飞书群机器人！**",
         "missing_webhook": "⚠️ **已生成预览与 Word，但 GitHub 尚未配置 `FEISHU_WEBHOOK` 密钥**",
-        "rejected": f"❌ **飞书群机器人拒绝了本次请求**（{delivery.get('detail', '')}）",
+        "rejected": f"❌ **飞书卡片未送达**（{delivery.get('detail', '')}）",
         "unknown": f"⚠️ **飞书群机器人返回状态未明，请检查群消息**（{delivery.get('detail', '')}）",
     }.get(delivery["state"], f"状态：{delivery['state']}")
 

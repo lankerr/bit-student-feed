@@ -34,7 +34,12 @@ SHELF_REFRESH = 6 * 3600
 FOLLOWS_PER_RUN = 2
 QUIET_AFTER = 14 * 86400
 CAREER_ACCOUNT = "北理就业"
-CAREER_SEARCHES = ("北理就业", "北理就业 招聘", "北理就业 校园招聘", "北理就业 实习", "北理就业 选调", "北理就业 人才引进")
+# Narrower phrases recover hits hidden by the ranking of broader queries.
+CAREER_SEARCHES = (
+    "北理就业", "北理就业 招聘", "北理就业 校园招聘", "北理就业 校园招聘正式启动",
+    "北理就业 实习", "北理就业 研究所", "北理就业 选调", "北理就业 定向招聘",
+    "北理就业 人才引进", "北理就业 {year}年度校园招聘",
+)
 
 
 def iso(ts):
@@ -226,27 +231,7 @@ class Worker:
         search_interval = 6 * 3600 if career else 3 * 86400
         if (search_enabled and record.get("last_review")
                 and self.clock() - record.get("peer_search_at", 0) >= search_interval):
-            # Use one normal poll slot for other recent posts from this publisher.
-            # Always return to the latest cover after this search, even on failure.
-            cursor = record.get("search_cursor", 0)
-            query = CAREER_SEARCHES[cursor % len(CAREER_SEARCHES)] if career else None
-            try:
-                items = self._call(peer_unions.search_articles, self.session, account, self.clock(), query)
-            except WeReadError as exc:
-                record.update(peer_search_at=self.clock(), last_checked=self.clock(),
-                              error=exc.code, state="failed", next_due=self.clock() + 3600)
-                return
-            added = self.store.import_peer_search(items)
-            now = self.clock()
-            if career:
-                record["search_cursor"] = (cursor + 1) % len(CAREER_SEARCHES)
-            record["search_hits"] = len(items)
-            record.update(peer_search_at=now, last_checked=now, last_ok=now, error="", state="ok",
-                          next_due=now + min(300 if career else 8 * 3600, interval))
-            if added:
-                record.update(last_new=now, new_total=record.get("new_total", 0) + added)
-            summary["checked"] += 1
-            summary["new"] += added
+            self._search_publisher(account, record, summary, career)
             return
         try:
             cover = self._call(self.session.cover, account["book_id"])
@@ -288,6 +273,47 @@ class Worker:
         if added:
             record.update(last_new=now, new_total=int(record.get("new_total", 0)) + added)
             summary["new"] += added
+
+    def _search_publisher(self, account, record, summary, career):
+        # One phrase per rotation. Additional pages share the ordinary call budget and pacing.
+        cursor = record.get("search_cursor", 0)
+        query = None
+        if career:
+            today_local = datetime.fromtimestamp(self.clock(), TZ)
+            cohort = today_local.year + int(today_local.month >= 7)
+            query = CAREER_SEARCHES[cursor % len(CAREER_SEARCHES)].format(year=cohort)
+        continuation = None
+        seen = set()
+        for page in range(1, (CALLS_PER_RUN if career else 1) + 1):
+            try:
+                items, continuation = self._call(
+                    peer_unions.search_page, self.session, account, self.clock(), query, continuation
+                )
+            except WeReadError as exc:
+                # A malformed response must not pin the worker to one phrase indefinitely.
+                # Auth, quota and budget stops escape through Stop and retain their backoff.
+                if career:
+                    record["search_cursor"] = (cursor + 1) % len(CAREER_SEARCHES)
+                record.update(peer_search_at=self.clock(), last_checked=self.clock(), error=exc.code,
+                              state="failed", next_due=self.clock() + 3600)
+                return
+            if career:
+                record["search_cursor"] = (cursor + 1) % len(CAREER_SEARCHES)
+            # Commit each page before another network call can fail or hit a limit.
+            fresh = [item for item in items if item["url"] not in seen]
+            seen.update(item["url"] for item in fresh)
+            added = self.store.import_peer_search(fresh)
+            now = self.clock()
+            record.update(search_hits=len(seen), search_pages=page, search_more=bool(continuation),
+                          peer_search_at=now, last_checked=now, last_ok=now, error="", state="ok",
+                          next_due=now + min(300 if career else 8 * 3600, account["interval"]))
+            if added:
+                record.update(last_new=now, new_total=record.get("new_total", 0) + added)
+            if page == 1:
+                summary["checked"] += 1
+            summary["new"] += added
+            if not continuation or self.calls_left <= 0:
+                break
 
     def _fetch_bodies(self, limit, summary):
         limits = self.state["limits"]
@@ -332,8 +358,9 @@ class Worker:
                 "origin": "weread", "scope": "weread_search" if "search_hits" in record else "weread_latest",
                 "checked_at": iso(record.get("last_checked")),
                 "last_successful_at": iso(record.get("last_ok")), "state": state,
-                "pages": 1 if record.get("last_checked") else 0, "fetched": int(record.get("new_total", 0)),
-                "count": None, "complete": False, "truncated": False, "error": record.get("error") or ""})
+                "pages": record.get("search_pages", 1 if record.get("last_checked") else 0),
+                "fetched": int(record.get("new_total", 0)), "count": None, "complete": False,
+                "truncated": record.get("name") == CAREER_ACCOUNT and bool(record.get("search_more")), "error": record.get("error") or ""})
         limits = self.state["limits"]
         summary = {"session": self.state["session"].get("state"), "checked_at": iso(self.state["session"].get("checked_at")),
                    "accounts": len(audits), "followed": sum(1 for r in self.state["accounts"].values() if r.get("followed")),

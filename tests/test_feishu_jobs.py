@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import requests
+
 from bitfeed import digest, feishu
 from bitfeed.store import Store
 
@@ -55,6 +57,31 @@ class FeishuJobTests(unittest.TestCase):
                 self.assertEqual(text.count(entry["url"]), 1)
             with store.connection() as db:
                 self.assertEqual(db.execute("select count(*) from delivered_articles where article_id like 'post-%'").fetchone()[0], 46)
+
+    def test_only_first_page_connect_timeout_allows_next_scheduled_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(digest, "SITE_DIR", Path(tmp)), \
+                patch("requests.Session.post", side_effect=[requests.ConnectTimeout(), response(0)]) as post:
+            store = Store(Path(tmp) / "data")
+            r = report()
+            failed = digest.send(store, "test", report=r)
+            self.assertEqual((failed["state"], failed["cards_sent"]), ("rejected", 0))
+            self.assertNotIn("digest:window_end", store.metadata())
+            self.assertEqual(digest.send(store, "test", report=r)["state"], "sent")
+            self.assertTrue(digest.send(store, "test", report=r)["duplicate"])
+            self.assertEqual(post.call_count, 2)
+
+    @patch("bitfeed.feishu.time.sleep")
+    def test_timeouts_after_possible_acceptance_must_not_replay_cards(self, sleep):
+        for errors in ([requests.ReadTimeout()], [response(0), requests.ConnectTimeout()]):
+            with self.subTest(sent=len(errors)-1), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(digest, "SITE_DIR", Path(tmp)), \
+                    patch("requests.Session.post", side_effect=errors) as post:
+                store = Store(Path(tmp) / "data")
+                r = report(260)
+                result = digest.send(store, "test", report=r)
+                self.assertEqual((result["state"], result["cards_sent"]), ("unknown", len(errors)-1))
+                self.assertTrue(digest.send(store, "test", report=r)["duplicate"])
+                self.assertEqual(post.call_count, len(errors))
 
     @patch("bitfeed.feishu.time.sleep")
     def test_large_edition_splits_links_without_losing_any_in_direct_send(self, sleep):
