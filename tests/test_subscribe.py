@@ -157,6 +157,35 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(queries, list(CAREER_SEARCHES[:3]))
         self.assertGreater(worker.state["limits"]["cooldown_until"], self.clock())
 
+    def test_career_rotation_round_trip_recovers_secondary_posts_from_empty_store(self):
+        # Replay the observed issue indices with synthetic titles and URLs, without manual imports.
+        account = dict(ACCOUNTS["accounts"][0], interval=3600, book_id=JOB)
+        worker = self.worker({})
+        worker.session = mock.Mock()
+        worker.state = worker._load_state()
+        ts = int(self.clock())
+        url = "https://mp.weixin.qq.com/s?__biz=Mzg5ODcwMTAyMA%3D%3D&mid=56789&idx="
+
+        def search(method, path, body):
+            indices = {"北理就业 研究所": [2, 3, 4], "北理就业 清算": [5],
+                       "北理就业 定向招聘": [4], "北理就业 校园招聘正式启动": [3]}.get(body["query"], [])
+            items = [{"title": f"招聘｜单位{i}", "date": ts - 60, "doc_url": url + str(i)} for i in indices]
+            return {"content": {"ret": 0, "data": [{"items": items}]}}
+
+        worker.session.call.side_effect = search
+        record = {"last_review": "cover"}
+        summary = {"new": 0, "checked": 0}
+        for _ in CAREER_SEARCHES:
+            worker.calls_left = 1
+            worker._poll(account, record, summary)
+            self.clock.now += 7 * 3600
+        self.assertEqual((summary["new"], record["search_cursor"]), (4, 0))
+        r = digest.build(self.store, now=self.clock(), use_model=False)
+        pages = digest.card_pages(r, "https://example.org/test.docx")
+        self.assertTrue(pages[0][1]["expanded"])
+        text = pages[0][1]["elements"][0]["content"]
+        self.assertEqual([text.count(url + str(i)) for i in range(2, 6)], [1, 1, 1, 1])
+
     def test_career_year_phrase_follows_the_recruitment_cycle_and_wraps(self):
         for month, year in ((6, 2026), (7, 2027), (12, 2027)):
             worker = self.worker({})
